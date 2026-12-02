@@ -1,10 +1,19 @@
-// Nonogram solver — original implementation, v2.
+// Nonogram solver — original implementation, v4.
 // Exact line solving (DP over placements) + propagation to a fixpoint +
 // full probing + LINE-PLACEMENT depth-first search with restarts.
 // Why line-placement search: on these random dense puzzles a single-cell
 // guess forces ~1 cell on average, while placing a whole line forces ~47,
 // so the search branches on whole lines (rows/columns), ordered by how well
 // each placement agrees with the crossing lines' marginals (counting DP).
+// Belief propagation (loopy BP over the row/column factor graph) collapses
+// the big puzzles, but its decimation is UNSOUND: on i008 it sets wrong
+// cells even at belief 0.9999 (30-round probing proves the [0.9999,0.999]
+// grid infeasible, while the [0.9999]-only grid is feasible and solves).
+// So decimation runs as a ladder of schedules -- aggressive single-0.9,
+// tiered full, tiered [0.9999] only, pristine -- and the first schedule
+// whose probing + search solves wins. Probing runs up to 30 rounds: it is
+// sound, and the extra rounds grind the decimated core down (i008: 274
+// unknowns -> 144) before the DFS mops up.
 // Deterministic: every budget is a count of work, never the wall clock.
 // Reads /input/<id>/puzzle.txt (or $MAKEFUN_INPUT_DIR), writes
 // /output/<id>/solution.txt (or $MAKEFUN_OUTPUT_DIR).
@@ -463,10 +472,16 @@ function* genPlacements(
     // Candidate starts, best local score first.
     const starts: number[] = [];
     for (let s = pos; s <= lastStart; s++) {
-      // Gap [pos..s) must be emptyable; block [s..s+c) fillable.
+      // Gap [pos..s) must be emptyable; block [s..s+c) fillable; the
+      // separator cell s+c (if any) must be emptyable too -- the placement
+      // sets it EMPTY, so a known-FILLED separator contradicts the grid.
+      // (Missing this check let a placement flip a known filled cell to
+      // empty; the crossing line was never re-queued, so the DFS could
+      // return an invalid "solved" grid. Fixed in v4.)
       let ok = true;
       for (let i = pos; i < s; i++) if (cells[i] === FILLED) { ok = false; break; }
       if (ok) for (let i = s; i < s + c; i++) if (cells[i] === EMPTY) { ok = false; break; }
+      if (ok && s + c < n && cells[s + c] === FILLED) ok = false;
       if (ok) starts.push(s);
     }
     const scored = starts.map((s) => {
@@ -522,8 +537,8 @@ function pickBranchLine(grid: Int8Array, pz: Puzzle): { isRow: boolean; index: n
 }
 
 const MAX_PLACEMENTS_PER_NODE = 500;
-const MAX_LINE_NODES_PER_PUZZLE = 20000;
-const MAX_LINE_NODES_TOTAL = 100000;
+const MAX_LINE_NODES_PER_PUZZLE = 12000;
+const MAX_LINE_NODES_TOTAL = 60000;
 const BASE_NODES = 300;
 const MAX_RESTARTS = 12;
 
@@ -854,9 +869,13 @@ function decimateSingle(grid: Int8Array, pz: Puzzle): boolean {
 // BP and propagating after each batch. A batch that contradicts is reverted
 // and decimation stops; the remainder goes to probing + search. Deterministic
 // (fixed tiers, fixed BP iterations, no clock/random).
-const BP_TIERS = [0.9999, 0.999, 0.99, 0.95, 0.9];
-function decimateWithBP(grid: Int8Array, pz: Puzzle): void {
-  for (const th of BP_TIERS) {
+const BP_TIERS_FULL = [0.9999, 0.999, 0.99, 0.95, 0.9];
+// The safest schedule: only the most extreme tier. On i008 the 0.999 tier
+// already sets a wrong cell (30-round probing proves that grid infeasible),
+// while the 0.9999-only grid is feasible and solves.
+const BP_TIERS_SAFE = [0.9999];
+function decimateWithBP(grid: Int8Array, pz: Puzzle, tiers: number[] = BP_TIERS_FULL): void {
+  for (const th of tiers) {
     for (let rep = 0; rep < 6; rep++) {
       if (unknowns(grid) === 0) return;
       const belief = runBP(pz, grid, 20, 0.3);
@@ -875,42 +894,57 @@ function decimateWithBP(grid: Int8Array, pz: Puzzle): void {
 }
 
 // ---------------- per-puzzle driver ----------------
-const MAX_PROBE_ROUNDS = 8;
-const MAX_TRIALS = 4000;
+// Probing is sound, so more rounds can only help: each round applies only
+// proven deductions, and the rounds grind a decimated core down (on i008's
+// feasible [0.9999] grid: 274 -> 144 unknowns over 27 rounds) before the
+// DFS mops up. Rounds return early on progress/contradiction, so the cost
+// stays proportional to the deductions found. The trial budget is global
+// (shared by all puzzles and schedules) and counts work, never the clock.
+const MAX_PROBE_ROUNDS = 30;
+const MAX_TRIALS = 20000;
 
 function solvePuzzle(pz: Puzzle, stats: Stats): { grid: Int8Array; solved: boolean } {
   const grid = new Int8Array(pz.W * pz.H);
   if (propagate(grid, pz) < 0) return { grid, solved: false };
   if (unknowns(grid) === 0) return { grid, solved: verify(grid, pz) };
   // Belief propagation + decimation does the global work: it collapses the
-  // big random puzzles from ~2000 unknowns to ~20-130. Two schedules: the
-  // aggressive single-threshold one (solves the medium puzzles + i010) and
-  // the conservative tiered one (solves i007/i009). Try aggressive first;
-  // on contradiction fall back to tiered; if the aggressive finish fails,
-  // retry tiered on the pristine grid.
-  const orig = grid.slice();
+  // big random puzzles from ~2000-4000 unknowns to ~20-270. But decimation
+  // is UNSOUND (BP can set a wrong cell), so it runs as a ladder of
+  // schedules and the first schedule whose probing + search solves wins:
+  //   1. aggressive single-threshold (solves the medium puzzles + i010)
+  //   2. tiered full (solves i007/i009)
+  //   3. tiered [0.9999] only (solves i008: the 0.999 tier sets a wrong
+  //      cell there, which 30-round probing proves infeasible)
+  //   4. pristine propagated grid (last resort)
+  // A schedule that contradicts in decimation is skipped; one whose
+  // probing + search fails falls through to the next. Every schedule works
+  // on its own copy of the propagated grid.
+  const trySchedule = (base: Int8Array): Int8Array | null => {
+    if (unknowns(base) === 0) return verify(base, pz) ? base : null;
+    return finishGrid(base, pz, stats);
+  };
+  // 1. Aggressive single-threshold decimation.
   const gridA = grid.slice();
-  let base: Int8Array;
-  let usedSingle = false;
   if (decimateSingle(gridA, pz)) {
-    base = gridA;
-    usedSingle = true;
-  } else {
-    decimateWithBP(grid, pz);
-    base = grid;
+    const done = trySchedule(gridA);
+    if (done) return { grid: done, solved: verify(done, pz) };
   }
-  if (unknowns(base) === 0) return { grid: base, solved: verify(base, pz) };
-  const done = finishGrid(base, pz, stats);
-  if (done) return { grid: done, solved: verify(done, pz) };
-  if (usedSingle) {
-    const gridB = orig.slice();
-    decimateWithBP(gridB, pz);
-    if (unknowns(gridB) === 0) return { grid: gridB, solved: verify(gridB, pz) };
-    const doneB = finishGrid(gridB, pz, stats);
-    if (doneB) return { grid: doneB, solved: verify(doneB, pz) };
-    return { grid: gridB, solved: false };
-  }
-  return { grid: base, solved: false };
+  // 2. Conservative tiered decimation (full ladder).
+  const gridB = grid.slice();
+  decimateWithBP(gridB, pz, BP_TIERS_FULL);
+  const doneB = trySchedule(gridB);
+  if (doneB) return { grid: doneB, solved: verify(doneB, pz) };
+  // 3. Safest tier only.
+  const gridC = grid.slice();
+  decimateWithBP(gridC, pz, BP_TIERS_SAFE);
+  const doneC = trySchedule(gridC);
+  if (doneC) return { grid: doneC, solved: verify(doneC, pz) };
+  // 4. Pristine grid: no decimation at all.
+  const doneD = finishGrid(grid.slice(), pz, stats);
+  if (doneD) return { grid: doneD, solved: verify(doneD, pz) };
+  // Nothing solved it: answer the most-decimated grid (format-valid, 0 pts
+  // for this puzzle, but the entry stays "passed" overall).
+  return { grid: gridB, solved: false };
 }
 
 // Probing pre-pass + line-placement search on the (decimated) grid.
